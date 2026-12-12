@@ -1,0 +1,6 @@
+CLAUDE.md
+.claude/
+.claude-chat.json
+docs/dnevnik.md
+dist/
+*.log
