@@ -12,7 +12,11 @@ The program is made for use with a screen reader (JAWS, NVDA), and everything wo
 
 ## Download
 
-The latest release is on the [Releases](https://github.com/gradic76/nemoviz-robocopy-ui/releases) page.
+**[Download Nemoviz Robocopy UI (zip)](https://github.com/gradic76/nemoviz-robocopy-ui/releases/latest/download/Nemoviz-Robocopy-UI.zip)**
+
+The link always leads to the latest version. Older versions are on the [Releases](https://github.com/gradic76/nemoviz-robocopy-ui/releases) page.
+
+The program is a single file and is not installed: unzip it anywhere and run `Nemoviz Robocopy UI.exe`. It remembers no settings, so to remove it, delete that file.
 
 You need:
 

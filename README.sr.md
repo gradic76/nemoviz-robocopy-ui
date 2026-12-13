@@ -12,7 +12,11 @@ Program je napravljen za rad sa čitačem ekrana (JAWS, NVDA) i sve se radi tast
 
 ## Preuzimanje
 
-Poslednje izdanje je na stranici [Releases](https://github.com/gradic76/nemoviz-robocopy-ui/releases).
+**[Preuzmite Nemoviz Robocopy UI (zip)](https://github.com/gradic76/nemoviz-robocopy-ui/releases/latest/download/Nemoviz-Robocopy-UI.zip)**
+
+Veza uvek vodi na najnoviju verziju. Starije verzije su na stranici [Releases](https://github.com/gradic76/nemoviz-robocopy-ui/releases).
+
+Program je jedna datoteka i ne instalira se: raspakujte zip bilo gde i pokrenite `Nemoviz Robocopy UI.exe`. Podešavanja ne pamti, pa za uklanjanje izbrišite tu datoteku.
 
 Potrebno je:
 
