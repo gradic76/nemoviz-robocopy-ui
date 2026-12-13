@@ -6,7 +6,7 @@
 //   A .lang file says which Windows languages it is for with `#culture=sr,sr-Latn`; the
 //   longest tag matching the start of the UI culture name wins (sr-Cyrl-RS -> sr-Cyrl over sr).
 //   No match -> English, the international fallback; no English file -> Croatian.
-// Format: `Croatian text=translation`, one per line, UTF-8, in `<program>\jezici\*.lang`.
+// Format: `Croatian text=translation`, one per line, UTF-8, in jezici\*.lang, embedded in the exe.
 // Keys never contain = or line breaks; tools\provjeri-jezike.pl checks the files against src.
 using System;
 using System.Collections.Generic;
@@ -22,7 +22,25 @@ static class L
     /// <summary>The culture tag of the language in use, for example hr, en, sr-Cyrl.</summary>
     public static string Current = "hr";
 
-    static string Folder { get { return Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "jezici"); } }
+    // The .lang files are embedded in the exe (gradi.sh, -resource), so the program is one file
+    // (author, 2026-12-13: portable, no outside language folder; languages are added by us).
+    static readonly Dictionary<string, string[]> files = new Dictionary<string, string[]>(StringComparer.OrdinalIgnoreCase);
+
+    static void LoadFiles()
+    {
+        if (files.Count > 0) return;
+        var asm = System.Reflection.Assembly.GetExecutingAssembly();
+        foreach (string res in asm.GetManifestResourceNames())
+        {
+            if (!res.EndsWith(".lang", StringComparison.OrdinalIgnoreCase)) continue;
+            using (var s = asm.GetManifestResourceStream(res))
+            using (var r = new StreamReader(s, Encoding.UTF8))
+                files[Path.GetFileNameWithoutExtension(res)] = r.ReadToEnd().Split('\n');
+        }
+    }
+
+    /// <summary>Culture tags of the embedded languages, for checks.</summary>
+    public static IEnumerable<string> Embedded() { LoadFiles(); return files.Keys; }
 
     static int MatchLength(string culture, string tag)
     {
@@ -33,10 +51,10 @@ static class L
         return 0;
     }
 
-    static string[] Cultures(string file)
+    static string[] Cultures(string[] lines)
     {
-        foreach (string r in File.ReadAllLines(file, Encoding.UTF8))
-            if (r.StartsWith("#culture=")) return r.Substring(9).Split(',');
+        foreach (string r in lines)
+            if (r.StartsWith("#culture=")) return r.Substring(9).Trim().Split(',');
         return new string[0];
     }
 
@@ -48,38 +66,28 @@ static class L
         Current = "hr";
         int best = 0;
         foreach (string tag in BuiltIn) best = Math.Max(best, MatchLength(culture, tag));
-        string chosen = null, english = null;
+        string chosen = null;
         try
         {
-            if (Directory.Exists(Folder))
-            {
-                foreach (string f in Directory.GetFiles(Folder, "*.lang"))
+            LoadFiles();
+            foreach (var kv in files)
+                foreach (string tag in Cultures(kv.Value))
                 {
-                    string name = Path.GetFileNameWithoutExtension(f);
-                    if (name.Equals("en", StringComparison.OrdinalIgnoreCase)) english = f;
-                    foreach (string tag in Cultures(f))
-                    {
-                        int n = MatchLength(culture, tag);
-                        if (n > best) { best = n; chosen = f; }
-                    }
+                    int n = MatchLength(culture, tag);
+                    if (n > best) { best = n; chosen = kv.Key; }
                 }
-            }
         }
         catch { }
-        if (best == 0) chosen = english;
+        if (best == 0 && files.ContainsKey("en")) chosen = "en";
         if (chosen == null) return;
-        try
+        foreach (string line in files[chosen])
         {
-            foreach (string line in File.ReadAllLines(chosen, Encoding.UTF8))
-            {
-                string r = line.TrimEnd();
-                if (r.Length == 0 || r[0] == '#') continue;
-                int j = r.IndexOf('=');
-                if (j > 0) map[r.Substring(0, j).Trim()] = r.Substring(j + 1).Trim();
-            }
-            Current = Path.GetFileNameWithoutExtension(chosen);
+            string r = line.TrimEnd();
+            if (r.Length == 0 || r[0] == '#') continue;
+            int j = r.IndexOf('=');
+            if (j > 0) map[r.Substring(0, j).Trim()] = r.Substring(j + 1).Trim();
         }
-        catch { map.Clear(); }
+        Current = chosen;
     }
 
     /// <summary>The translation; the key IS the Croatian text. Empty or missing = Croatian.</summary>
