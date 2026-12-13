@@ -1,21 +1,20 @@
 // Nemoviz Robocopy UI -- simple accessible front end for robocopy.
 // Pick source (A) and destination (B), set switches, run, get a plain-language summary.
-// Run with -SelfTest to copy a small temp tree without showing the window (use rctest.exe).
+// The window is a real Win32 dialog (Win32.cs); the run itself is in Robo.cs.
+// Run with -SelfTest to copy a small temp tree without a window (use rctest.exe).
 // -Culture:sr-Cyrl-RS shows the program in that language, for testing; normally it follows Windows.
-// Ported 1:1 from the PowerShell version (Robocopy.cmd, 2026-11-30).
 // Every text the user sees goes through L.T / L.F; the key is the Croatian text (see L.cs).
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
-using System.Drawing;
 using System.IO;
 using System.Linq;
 using System.Net;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
-using System.Windows.Forms;
 
 [assembly: AssemblyTitle("Nemoviz Robocopy UI")]
 [assembly: AssemblyProduct("Nemoviz Robocopy UI")]
@@ -42,341 +41,364 @@ namespace NemovizRobocopy
         [STAThread]
         static int Main(string[] args)
         {
-            Application.EnableVisualStyles();
-            Application.SetCompatibleTextRenderingDefault(false);
             string culture = null;
-            bool selfTest = false;
+            bool selfTest = false, uiCheck = false;
             foreach (string a in args)
             {
                 string s = a.TrimStart('-', '/');
                 if (s.Equals("SelfTest", StringComparison.OrdinalIgnoreCase)) selfTest = true;
+                else if (s.Equals("UiCheck", StringComparison.OrdinalIgnoreCase)) uiCheck = true;
                 else if (s.StartsWith("Culture:", StringComparison.OrdinalIgnoreCase)) culture = s.Substring(8);
             }
             L.Init(culture);
-            var form = new MainForm();
-            if (selfTest) return form.SelfTest();
-            Application.Run(form);
+            if (selfTest) return SelfTest();
+            if (uiCheck) { new MainDialog().Check(); return 0; }
+            new MainDialog().Run();
+            return 0;
+        }
+
+        // Copies a small temp tree twice without a window: counts, progress and summary.
+        static int SelfTest()
+        {
+            try { Console.OutputEncoding = Encoding.UTF8; } catch { }
+            Console.WriteLine("language: " + L.Current);
+            string root = Path.Combine(Path.GetTempPath(), "robogui-test-" + Guid.NewGuid().ToString("N"));
+            string src = Path.Combine(root, "izvor šđčćž");
+            string dst = Path.Combine(root, "odredište");
+            Directory.CreateDirectory(Path.Combine(src, "podmapa"));
+            File.WriteAllText(Path.Combine(src, "a.txt"), "a\r\n");
+            File.WriteAllText(Path.Combine(src, "b.txt"), "b\r\n");
+            File.WriteAllText(Path.Combine(src, "podmapa\\čćž.txt"), "c\r\n");
+            var blob = new byte[200 * 1024];
+            for (int i = 1; i <= 1500; i++) File.WriteAllBytes(Path.Combine(src, "podmapa\\f" + i + ".bin"), blob);
+            var o = new Options { Src = src, Dst = dst, Log = false, Threads = 2 };
+            foreach (int pass in new[] { 1, 2 })
+            {
+                var r = new Runner();
+                Console.WriteLine("--- pass " + pass);
+                Console.WriteLine(Runner.Preview(o));
+                r.Start(o);
+                r.Proc.WaitForExit();
+                r.EndCount();
+                Console.WriteLine("count phase total: " + r.Total);
+                r.StartPhase2(o);
+                var seen = new List<int>();
+                while (!r.Proc.HasExited)
+                {
+                    Thread.Sleep(200);
+                    r.ReadProgress();
+                    seen.Add(r.Percent());
+                }
+                r.ReadProgress();
+                Console.WriteLine("percent samples: " + string.Join(" ", seen.Distinct()));
+                Console.WriteLine("copied lines counted: " + r.Done);
+                Console.WriteLine(r.Summary(r.Proc.ExitCode));
+                Runner.TryDelete(r.LogPath);
+            }
+            Directory.Delete(root, true);
             return 0;
         }
     }
 
-    sealed class Choice
+    sealed class MainDialog
     {
-        public readonly string T, A, D;
-        public Choice(string t, string a, string d = null) { T = t; A = a; D = d; }
-    }
+        const int ID_SRC = 101, ID_SRCBTN = 102, ID_DST = 103, ID_DSTBTN = 104, ID_MODE = 105, ID_COPY = 106,
+            ID_RETRY = 107, ID_WAIT = 108, ID_THREADS = 109, ID_DRY = 110, ID_Z = 111, ID_XO = 112, ID_XJ = 113,
+            ID_XA = 114, ID_LOG = 115, ID_XD = 116, ID_XF = 117, ID_CMD = 118, ID_STATUS = 119,
+            ID_RUN = 120, ID_STOP = 121, ID_HELP = 122, ID_EXIT = 123, NO_ID = 0xFFFF;
+        const uint WM_UPDATE_RESULT = W.WM_APP + 1;
+        static readonly IntPtr TIMER = (IntPtr)1;
 
-    sealed class MainForm : Form
-    {
-        static Choice[] Modes;
-        static Choice[] Copies;
+        readonly DlgProc proc;
+        IntPtr h;
+        readonly Runner run = new Runner();
+        Options runOpts;
+        bool checking;
+        string updTag, updErr;
 
-        [System.Runtime.InteropServices.DllImport("user32.dll")]
-        static extern bool PostMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
+        public MainDialog() { proc = Proc; }
 
-        static readonly Regex FileLineRx = new Regex(@"^\s*(New File|Newer|Older|Changed|Tweaked)\s", RegexOptions.IgnoreCase);
+        IntPtr Item(int id) { return W.GetDlgItem(h, id); }
+        bool Checked(int id) { return W.SendMessage(Item(id), W.BM_GETCHECK, IntPtr.Zero, IntPtr.Zero) == (IntPtr)1; }
+        void Check(int id, bool on) { W.SendMessage(Item(id), W.BM_SETCHECK, (IntPtr)(on ? 1 : 0), IntPtr.Zero); }
+        int Sel(int id) { return (int)W.SendMessage(Item(id), W.CB_GETCURSEL, IntPtr.Zero, IntPtr.Zero); }
+        void FocusTo(int id) { W.SendMessage(h, W.WM_NEXTDLGCTL, Item(id), (IntPtr)1); }
 
-        readonly TableLayoutPanel t;
-        int tab;
-        int row = -1;
-
-        readonly TextBox tbSrc, tbDst, tbXD, tbXF, tbCmd;
-        readonly ComboBox cbMode, cbCopy, cbRetry, cbWait, cbThreads;
-        readonly CheckBox chkDry, chkZ, chkXO, chkXJ, chkXA, chkLog;
-        readonly Label lbStatus;
-        readonly Button btnOk, btnStop, btnHelp, btnExit;
-        readonly ContextMenu helpMenu;
-        readonly System.Windows.Forms.Timer timer;
-
-        Process proc;
-        string logPath, countLog, phase, partial = "";
-        bool stopped, dryRun, checking;
-        long total, done, readPos;
-
-        // ---------- layout helpers ----------
-
-        public MainForm()
+        int Msg(string text, uint flags = W.MB_ICONINFORMATION, string title = "Robocopy")
         {
-            Modes = new[]
-            {
-                new Choice(L.T("Kopiraj s podmapama, i praznima (/E)"), "/E"),
-                new Choice(L.T("Kopiraj samo glavnu mapu, bez podmapa"), ""),
-                new Choice(L.T("Zrcali: kopiraj i obriši višak na odredištu (/MIR)"), "/MIR", "mir"),
-                new Choice(L.T("Premjesti: kopiraj s podmapama pa obriši izvor (/E /MOVE)"), "/E /MOVE", "move"),
-            };
-            Copies = new[]
-            {
-                new Choice(L.T("Sadržaj, atribute i vremena (/COPY:DAT)"), "/COPY:DAT"),
-                new Choice(L.T("Uz to i dozvole (/COPY:DATS)"), "/COPY:DATS"),
-                new Choice(L.T("Uz to dozvole i vlasnika, traži administratora (/COPY:DATSO)"), "/COPY:DATSO"),
-            };
-
-            // Auto scaling to the screen DPI runs when layout resumes, as in designer code.
-            SuspendLayout();
-            Text = "Robocopy";
-            StartPosition = FormStartPosition.CenterScreen;
-            FormBorderStyle = FormBorderStyle.FixedDialog;
-            MaximizeBox = false;
-            AutoScaleDimensions = new SizeF(96, 96);
-            AutoScaleMode = AutoScaleMode.Dpi;
-            AutoSize = true;
-            AutoSizeMode = AutoSizeMode.GrowAndShrink;
-            try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
-
-            t = new TableLayoutPanel();
-            t.ColumnCount = 3;
-            for (int i = 0; i < 3; i++) t.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-            t.AutoSize = true;
-            t.AutoSizeMode = AutoSizeMode.GrowAndShrink;
-            t.Padding = new Padding(10);
-            t.Location = new Point(0, 0);
-            Controls.Add(t);
-
-            // ---------- controls ----------
-
-            tbSrc = AddPathRow(L.T("&A, izvor:"), L.T("Izvor"), L.T("Odaberi i&zvor..."), L.T("Odaberi izvornu mapu"));
-            tbDst = AddPathRow(L.T("&B, odredište:"), L.T("Odredište"), L.T("Odaberi o&dredište..."), L.T("Odaberi odredišnu mapu"));
-
-            cbMode = AddComboRow(L.T("Način:"), L.T("Način"), Modes.Select(m => m.T), 0);
-            cbCopy = AddComboRow(L.T("Što kopirati:"), L.T("Što kopirati"), Copies.Select(c => c.T), 0);
-            cbRetry = AddComboRow(L.T("Broj ponavljanja (/R):"), L.T("Broj ponavljanja"), new[] { "0", "1", "2", "3", "5", "10" }, 2);
-            cbWait = AddComboRow(L.T("Pauza (/W):"), L.T("Pauza"), new[] { "1 s", "5 s", "10 s", "30 s" }, 1);
-            cbThreads = AddComboRow(L.T("Broj niti (/MT):"), L.T("Broj niti"), new[] { L.T("Jedna"), "4", "8", "16", "32" }, 2);
-
-            chkDry = AddCheck(L.T("Simulacija: probna virtualna kopija (/L)"), false);
-            chkZ = AddCheck(L.T("Nastavi kopiranje velikih datoteka (/Z)"), false);
-            chkXO = AddCheck(L.T("Preskoči novije datoteke na odredištu (/XO)"), false);
-            chkXJ = AddCheck(L.T("Preskoči poveznice na druge mape (/XJ)"), true);
-            chkXA = AddCheck(L.T("Izostavi skrivene i sistemske datoteke (/XA:SH)"), false);
-            chkLog = AddCheck(L.T("Spremi zapisnik u Dokumenti\\Robocopy"), true);
-
-            tbXD = AddTextRow(L.T("Izostavi mape (/XD), odvoji s ;"), L.T("Izostavi mape"));
-            tbXF = AddTextRow(L.T("Izostavi datoteke (/XF), odvoji s ;"), L.T("Izostavi datoteke"));
-
-            AddRow();
-            Put(NewLabel(L.T("Naredba:")), 0);
-            tbCmd = new TextBox();
-            tbCmd.Multiline = true;
-            tbCmd.ReadOnly = true;
-            tbCmd.WordWrap = true;
-            tbCmd.ScrollBars = ScrollBars.Vertical;
-            tbCmd.Width = 420;
-            tbCmd.Height = 70;
-            tbCmd.AccessibleName = L.T("Naredba");
-            Put(tbCmd, 1, 2);
-
-            AddRow();
-            lbStatus = new Label();
-            lbStatus.AutoSize = true;
-            lbStatus.Text = L.T("Stanje: spremno.");
-            lbStatus.Margin = new Padding(3, 8, 3, 3);
-            Put(lbStatus, 0, 3);
-
-            // Buttons: Potvrdi, Zaustavi, Pomoć (a menu), Izlaz. Esc closes nothing (author,
-            // 2026-12-13); Zaustavi is available only while copying.
-            AddRow();
-            var flow = new FlowLayoutPanel();
-            flow.FlowDirection = FlowDirection.RightToLeft;
-            flow.AutoSize = true;
-            flow.Anchor = AnchorStyles.Right;
-            btnOk = new Button { Text = L.T("&Potvrdi"), AutoSize = true, FlatStyle = FlatStyle.System };
-            btnStop = new Button { Text = L.T("Za&ustavi"), AutoSize = true, FlatStyle = FlatStyle.System, Enabled = false };
-            btnHelp = new Button { Text = L.T("Po&moć"), AutoSize = true, FlatStyle = FlatStyle.System, AccessibleRole = AccessibleRole.ButtonMenu };
-            btnExit = new Button { Text = L.T("&Izlaz"), AutoSize = true, FlatStyle = FlatStyle.System };
-            flow.Controls.Add(btnExit);
-            flow.Controls.Add(btnHelp);
-            flow.Controls.Add(btnStop);
-            flow.Controls.Add(btnOk);
-            btnOk.TabIndex = 0;
-            btnStop.TabIndex = 1;
-            btnHelp.TabIndex = 2;
-            btnExit.TabIndex = 3;
-            Put(flow, 0, 3);
-
-            // A native Windows popup menu, not a ToolStrip: with ToolStrip JAWS read neither the
-            // underlined letters nor F1 (author, 2026-12-13). The posted Down arrow highlights the
-            // first item, as when a menu bar menu opens.
-            helpMenu = new ContextMenu();
-            helpMenu.MenuItems.Add(L.T("&Pomoć") + "\tF1", (s, e) => ShowHelp());
-            helpMenu.MenuItems.Add(L.T("Provjeri &ažuriranja"), (s, e) => CheckUpdates());
-            helpMenu.MenuItems.Add(L.T("Što je &novo"), (s, e) => ShowText(L.T("Što je novo"), WhatsNew()));
-            helpMenu.MenuItems.Add(L.T("&O programu"), (s, e) => ShowAbout());
-            helpMenu.Popup += (s, e) => PostMessage(btnHelp.Handle, 0x0100 /* WM_KEYDOWN */, (IntPtr)0x28 /* VK_DOWN */, IntPtr.Zero);
-
-            foreach (var c in new[] { tbSrc, tbDst, tbXD, tbXF }) c.TextChanged += (s, e) => UpdatePreview();
-            foreach (var c in new[] { cbMode, cbCopy, cbRetry, cbWait, cbThreads }) c.SelectedIndexChanged += (s, e) => UpdatePreview();
-            foreach (var c in new[] { chkDry, chkZ, chkXO, chkXJ, chkXA }) c.CheckedChanged += (s, e) => UpdatePreview();
-            UpdatePreview();
-
-            timer = new System.Windows.Forms.Timer();
-            timer.Interval = 500;
-            timer.Tick += (s, e) => OnTick();
-
-            btnOk.Click += (s, e) => OnOk();
-            btnStop.Click += (s, e) => { if (TestRunning()) ConfirmStop(); };
-            btnHelp.Click += (s, e) => helpMenu.Show(btnHelp, new Point(0, btnHelp.Height));
-            btnExit.Click += (s, e) => Close();
-            KeyPreview = true;
-            KeyDown += (s, e) =>
-            {
-                if (e.KeyCode == Keys.F1) { e.Handled = true; ShowHelp(); }
-            };
-            FormClosing += (s, e) =>
-            {
-                if (TestRunning() && !ConfirmStop()) e.Cancel = true;
-            };
-            ResumeLayout(false);
-            PerformLayout();
+            return W.MessageBox(h, text, title, flags);
         }
 
-        void AddRow()
-        {
-            row = t.RowCount;
-            t.RowCount = t.RowCount + 1;
-            t.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        }
+        // ---------- layout ----------
 
-        void Put(Control ctl, int col, int span = 1)
+        // Everything in dialog units; label and button widths are measured from the texts of the
+        // current language, so a longer translation widens its column instead of being cut off.
+        IntPtr BuildTemplate()
         {
-            ctl.TabIndex = tab;
-            tab++;
-            t.Controls.Add(ctl, col, row);
-            if (span > 1) t.SetColumnSpan(ctl, span);
-        }
-
-        static Label NewLabel(string text)
-        {
-            return new Label
+            const int M = 7, GAP = 4, EW = 240, EH = 12, ROW = EH + 2, BH = 14;
+            var t = new DlgTemplate();
+            string[] rowLabels =
             {
-                Text = text,
-                FlatStyle = FlatStyle.System,
-                AutoSize = true,
-                Anchor = AnchorStyles.Left,
-                Margin = new Padding(3, 6, 8, 3),
+                L.T("&A, izvor:"), L.T("&B, odredište:"), L.T("Način:"), L.T("Što kopirati:"), L.T("Broj ponavljanja (/R):"),
+                L.T("Pauza (/W):"), L.T("Broj niti (/MT):"), L.T("Izostavi mape (/XD), odvoji s ;"),
+                L.T("Izostavi datoteke (/XF), odvoji s ;"), L.T("Naredba:"),
             };
+            string[] checks =
+            {
+                L.T("Simulacija: probna virtualna kopija (/L)"), L.T("Nastavi kopiranje velikih datoteka (/Z)"),
+                L.T("Preskoči novije datoteke na odredištu (/XO)"), L.T("Preskoči poveznice na druge mape (/XJ)"),
+                L.T("Izostavi skrivene i sistemske datoteke (/XA:SH)"), L.T("Spremi zapisnik u Dokumenti\\Robocopy"),
+            };
+            int[] checkIds = { ID_DRY, ID_Z, ID_XO, ID_XJ, ID_XA, ID_LOG };
+            string[] buttons = { L.T("&Potvrdi"), L.T("Za&ustavi"), L.T("Po&moć"), L.T("&Izlaz") };
+            int[] buttonIds = { ID_RUN, ID_STOP, ID_HELP, ID_EXIT };
+            string srcBtn = L.T("Odaberi i&zvor..."), dstBtn = L.T("Odaberi o&dredište...");
+
+            int lw, bw, right; int[] cw, btw;
+            using (var ms = new W.Measure())
+            {
+                lw = rowLabels.Max(s => ms.Width(s)) + 2;
+                bw = Math.Max(50, Math.Max(ms.Width(srcBtn), ms.Width(dstBtn)) + 12);
+                cw = checks.Select(s => ms.Width(s) + 16).ToArray();
+                btw = buttons.Select(s => Math.Max(50, ms.Width(s) + 12)).ToArray();
+            }
+            int c1 = M + lw + GAP;
+            right = c1 + EW + GAP + bw;
+            right = Math.Max(right, M + cw.Max());
+            right = Math.Max(right, M + btw.Sum() + GAP * (btw.Length - 1));
+
+            int y = M;
+            uint edit = W.WS_TABSTOP | W.ES_AUTOHSCROLL, combo = W.WS_TABSTOP | W.CBS_DROPDOWNLIST | W.WS_VSCROLL;
+            t.Add(0, 0, M, y + 2, lw, 8, NO_ID, W.STATIC, rowLabels[0]);
+            t.Add(edit, W.WS_EX_CLIENTEDGE, c1, y, EW, EH, ID_SRC, W.EDIT, "");
+            t.Add(W.WS_TABSTOP, 0, c1 + EW + GAP, y, bw, EH, ID_SRCBTN, W.BUTTON, srcBtn);
+            y += ROW;
+            t.Add(0, 0, M, y + 2, lw, 8, NO_ID, W.STATIC, rowLabels[1]);
+            t.Add(edit, W.WS_EX_CLIENTEDGE, c1, y, EW, EH, ID_DST, W.EDIT, "");
+            t.Add(W.WS_TABSTOP, 0, c1 + EW + GAP, y, bw, EH, ID_DSTBTN, W.BUTTON, dstBtn);
+            y += ROW;
+            int[] comboIds = { ID_MODE, ID_COPY, ID_RETRY, ID_WAIT, ID_THREADS };
+            for (int i = 0; i < comboIds.Length; i++)
+            {
+                t.Add(0, 0, M, y + 2, lw, 8, NO_ID, W.STATIC, rowLabels[2 + i]);
+                t.Add(combo, 0, c1, y, EW, 120, comboIds[i], W.COMBOBOX, "");
+                y += ROW;
+            }
+            for (int i = 0; i < checks.Length; i++)
+            {
+                t.Add(W.WS_TABSTOP | W.BS_AUTOCHECKBOX, 0, M, y, cw[i], 10, checkIds[i], W.BUTTON, checks[i]);
+                y += 11;
+            }
+            y += 2;
+            t.Add(0, 0, M, y + 2, lw, 8, NO_ID, W.STATIC, rowLabels[7]);
+            t.Add(edit, W.WS_EX_CLIENTEDGE, c1, y, EW, EH, ID_XD, W.EDIT, "");
+            y += ROW;
+            t.Add(0, 0, M, y + 2, lw, 8, NO_ID, W.STATIC, rowLabels[8]);
+            t.Add(edit, W.WS_EX_CLIENTEDGE, c1, y, EW, EH, ID_XF, W.EDIT, "");
+            y += ROW;
+            t.Add(0, 0, M, y + 2, lw, 8, NO_ID, W.STATIC, rowLabels[9]);
+            t.Add(W.WS_TABSTOP | W.ES_MULTILINE | W.ES_READONLY | W.ES_AUTOVSCROLL | W.WS_VSCROLL, W.WS_EX_CLIENTEDGE,
+                c1, y, EW, 28, ID_CMD, W.EDIT, "");
+            y += 28 + GAP;
+            t.Add(W.SS_NOPREFIX, 0, M, y, right - M, 8, ID_STATUS, W.STATIC, L.T("Stanje: spremno."));
+            y += 12;
+            int x = right - btw.Sum() - GAP * (btw.Length - 1);
+            for (int i = 0; i < buttons.Length; i++)
+            {
+                uint st = W.WS_TABSTOP | W.BS_PUSHBUTTON | (buttonIds[i] == ID_STOP ? W.WS_DISABLED : 0);
+                t.Add(st, 0, x, y, btw[i], BH, buttonIds[i], W.BUTTON, buttons[i]);
+                x += btw[i] + GAP;
+            }
+            y += BH + M;
+            return t.Build("Robocopy", W.DS_MODALFRAME | W.DS_CENTER | W.WS_POPUP | W.WS_CAPTION | W.WS_SYSMENU | W.WS_MINIMIZEBOX,
+                W.WS_EX_APPWINDOW, right + M, y);
         }
 
-        TextBox AddPathRow(string labelText, string name, string buttonText, string dialogText)
+        public void Run()
         {
-            AddRow();
-            Put(NewLabel(labelText), 0);
-            var tb = new TextBox { Width = 420, AccessibleName = name };
-            Put(tb, 1);
-            var b = new Button { Text = buttonText, AutoSize = true, FlatStyle = FlatStyle.System };
-            b.Click += (s, e) =>
+            IntPtr tmpl = BuildTemplate();
+            try { W.DialogBoxIndirectParam(W.GetModuleHandle(IntPtr.Zero), tmpl, IntPtr.Zero, proc, IntPtr.Zero); }
+            finally { Marshal.FreeHGlobal(tmpl); }
+        }
+
+        // -UiCheck: the dialog created hidden (no focus taken), its controls listed with their
+        // places in pixels, and the preview after typing a source and destination.
+        public void Check()
+        {
+            Console.OutputEncoding = Encoding.UTF8;
+            IntPtr tmpl = BuildTemplate();
+            IntPtr d = W.CreateDialogIndirectParam(W.GetModuleHandle(IntPtr.Zero), tmpl, IntPtr.Zero, proc, IntPtr.Zero);
+            Marshal.FreeHGlobal(tmpl);
+            if (d == IntPtr.Zero) { Console.WriteLine("dialog NOT created"); return; }
+            W.RECT wr; W.GetWindowRect(d, out wr);
+            Console.WriteLine("window " + (wr.R - wr.L) + "x" + (wr.B - wr.T) + ", title: " + W.GetText(d));
+            foreach (IntPtr c in W.Children(d))
             {
-                using (var d = new FolderBrowserDialog())
+                W.RECT r; W.GetWindowRect(c, out r);
+                Console.WriteLine(string.Format("  {0,-9} {1,4},{2,4} {3,4}x{4,-3} {5}{6}", W.ClassOf(c), r.L - wr.L, r.T - wr.T,
+                    r.R - r.L, r.B - r.T, W.GetText(c).Replace("\r\n", " | "), W.IsWindowEnabled(c) ? "" : "  [disabled]"));
+            }
+            W.SetWindowText(Item(ID_SRC), @"C:\Izvor");
+            W.SetWindowText(Item(ID_DST), @"D:\Odredište\");
+            Console.WriteLine("preview: " + W.GetText(Item(ID_CMD)));
+            W.DestroyWindow(d);
+        }
+
+        void Init()
+        {
+            try
+            {
+                IntPtr big, small;
+                if (W.ExtractIconEx(Process.GetCurrentProcess().MainModule.FileName, 0, out big, out small, 1) > 0)
                 {
-                    d.Description = dialogText;
-                    string cur = tb.Text.Trim().Trim('"');
-                    if (cur.Length > 0 && Directory.Exists(cur)) d.SelectedPath = cur;
-                    if (d.ShowDialog(this) == DialogResult.OK) tb.Text = d.SelectedPath;
+                    W.SendMessage(h, W.WM_SETICON, (IntPtr)1, big);
+                    W.SendMessage(h, W.WM_SETICON, IntPtr.Zero, small);
                 }
+            }
+            catch { }
+            Fill(ID_MODE, Choices.Modes().Select(c => c.T), 0);
+            Fill(ID_COPY, Choices.Copies().Select(c => c.T), 0);
+            Fill(ID_RETRY, Choices.Retries, 2);
+            Fill(ID_WAIT, Choices.Waits, 1);
+            Fill(ID_THREADS, Choices.Threads(), 2);
+            Check(ID_XJ, true);
+            Check(ID_LOG, true);
+            W.MakeQuiet(Item(ID_CMD));
+            UpdatePreview();
+        }
+
+        void Fill(int id, IEnumerable<string> items, int sel)
+        {
+            IntPtr c = Item(id);
+            foreach (string s in items) W.SendMessage(c, W.CB_ADDSTRING, IntPtr.Zero, s);
+            W.SendMessage(c, W.CB_SETCURSEL, (IntPtr)sel, IntPtr.Zero);
+        }
+
+        Options Read()
+        {
+            return new Options
+            {
+                Src = W.GetText(Item(ID_SRC)), Dst = W.GetText(Item(ID_DST)),
+                XD = W.GetText(Item(ID_XD)), XF = W.GetText(Item(ID_XF)),
+                Mode = Sel(ID_MODE), Copy = Sel(ID_COPY), Retry = Sel(ID_RETRY), Wait = Sel(ID_WAIT), Threads = Sel(ID_THREADS),
+                Dry = Checked(ID_DRY), Z = Checked(ID_Z), XO = Checked(ID_XO), XJ = Checked(ID_XJ), XA = Checked(ID_XA),
+                Log = Checked(ID_LOG),
             };
-            Put(b, 2);
-            return tb;
-        }
-
-        ComboBox AddComboRow(string labelText, string name, IEnumerable<string> items, int def)
-        {
-            AddRow();
-            Put(NewLabel(labelText), 0);
-            var c = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 420, AccessibleName = name };
-            foreach (var i in items) c.Items.Add(i);
-            c.SelectedIndex = def;
-            Put(c, 1, 2);
-            return c;
-        }
-
-        CheckBox AddCheck(string text, bool isChecked)
-        {
-            AddRow();
-            var c = new CheckBox { Text = text, AutoSize = true, FlatStyle = FlatStyle.System, Checked = isChecked };
-            Put(c, 0, 3);
-            return c;
-        }
-
-        TextBox AddTextRow(string labelText, string name)
-        {
-            AddRow();
-            Put(NewLabel(labelText), 0);
-            var tb = new TextBox { Width = 420, AccessibleName = name };
-            Put(tb, 1, 2);
-            return tb;
-        }
-
-        // ---------- command building ----------
-
-        static string QuotePath(string p)
-        {
-            p = p.Trim().Trim('"');
-            if (p.EndsWith("\\")) p += ".";
-            return "\"" + p + "\"";
-        }
-
-        static string QuoteItem(string p)
-        {
-            return "\"" + p.Trim().Trim('"').TrimEnd('\\') + "\"";
-        }
-
-        static List<string> SplitList(string s)
-        {
-            return s.Split(';').Select(x => x.Trim()).Where(x => x.Length > 0).ToList();
-        }
-
-        List<string> GetArgList()
-        {
-            var a = new List<string>();
-            a.Add(QuotePath(tbSrc.Text));
-            a.Add(QuotePath(tbDst.Text));
-            string m = Modes[cbMode.SelectedIndex].A;
-            if (m.Length > 0) a.AddRange(m.Split(' '));
-            a.Add(Copies[cbCopy.SelectedIndex].A);
-            a.Add("/DCOPY:DAT");
-            a.Add("/R:" + cbRetry.SelectedItem);
-            a.Add("/W:" + Regex.Replace((string)cbWait.SelectedItem, @"\D", ""));
-            if (cbThreads.SelectedIndex > 0) a.Add("/MT:" + cbThreads.SelectedItem);
-            if (chkDry.Checked) a.Add("/L");
-            if (chkZ.Checked) a.Add("/Z");
-            if (chkXO.Checked) a.Add("/XO");
-            if (chkXJ.Checked) a.Add("/XJ");
-            if (chkXA.Checked) a.Add("/XA:SH");
-            var xd = SplitList(tbXD.Text);
-            if (xd.Count > 0) { a.Add("/XD"); foreach (var i in xd) a.Add(QuoteItem(i)); }
-            var xf = SplitList(tbXF.Text);
-            if (xf.Count > 0) { a.Add("/XF"); foreach (var i in xf) a.Add(QuoteItem(i)); }
-            a.Add("/NP");
-            return a;
         }
 
         void UpdatePreview()
         {
-            tbCmd.Text = "robocopy " + string.Join(" ", GetArgList()) + " /UNILOG:<" + L.T("zapisnik") + ">";
+            W.SetWindowText(Item(ID_CMD), Runner.Preview(Read()));
+        }
+
+        void SetTitle(string state)
+        {
+            W.SetWindowText(h, string.IsNullOrEmpty(state) ? "Robocopy" : "Robocopy – " + state);
+        }
+
+        // ---------- messages ----------
+
+        IntPtr Proc(IntPtr hwnd, uint msg, IntPtr wp, IntPtr lp)
+        {
+            switch (msg)
+            {
+                case W.WM_INITDIALOG:
+                    h = hwnd;
+                    Init();
+                    return (IntPtr)1;
+                case W.WM_HELP: // F1
+                    ShowHelp();
+                    return (IntPtr)1;
+                case W.WM_TIMER:
+                    OnTick();
+                    return (IntPtr)1;
+                case WM_UPDATE_RESULT:
+                    checking = false;
+                    ShowUpdateResult(updTag, updErr);
+                    return (IntPtr)1;
+                case W.WM_CLOSE: // close box and Alt+F4
+                    TryClose();
+                    return (IntPtr)1;
+                case W.WM_COMMAND:
+                    OnCommand(W.Low(wp), W.High(wp));
+                    return (IntPtr)1;
+            }
+            return IntPtr.Zero;
+        }
+
+        void OnCommand(int id, int code)
+        {
+            switch (id)
+            {
+                case ID_SRC: case ID_DST: case ID_XD: case ID_XF:
+                    if (code == 0x300 /* EN_CHANGE */) UpdatePreview();
+                    break;
+                case ID_MODE: case ID_COPY: case ID_RETRY: case ID_WAIT: case ID_THREADS:
+                    if (code == 1 /* CBN_SELCHANGE */) UpdatePreview();
+                    break;
+                case ID_DRY: case ID_Z: case ID_XO: case ID_XJ: case ID_XA:
+                    if (code == 0 /* BN_CLICKED */) UpdatePreview();
+                    break;
+                case ID_SRCBTN: Browse(ID_SRC, L.T("Odaberi izvornu mapu")); break;
+                case ID_DSTBTN: Browse(ID_DST, L.T("Odaberi odredišnu mapu")); break;
+                case ID_RUN: OnRun(); break;
+                case ID_STOP: if (run.Running) ConfirmStop(); break;
+                case ID_HELP: HelpMenu(); break;
+                case ID_EXIT: TryClose(); break;
+                // IDOK (Enter) and IDCANCEL (Esc) do nothing: Esc does not close (author, 2026-12-13).
+            }
+        }
+
+        void Browse(int editId, string title)
+        {
+            string cur = W.GetText(Item(editId)).Trim().Trim('"');
+            string p = null;
+            try { p = FolderPicker.Pick(h, title, cur); } catch { }
+            if (p != null) W.SetWindowText(Item(editId), p);
+        }
+
+        void TryClose()
+        {
+            if (run.Running && !ConfirmStop()) return;
+            W.KillTimer(h, TIMER);
+            W.EndDialog(h, IntPtr.Zero);
+        }
+
+        void HelpMenu()
+        {
+            IntPtr m = W.CreatePopupMenu();
+            W.AppendMenu(m, 0, (IntPtr)1, L.T("&Pomoć") + "\tF1");
+            W.AppendMenu(m, 0, (IntPtr)2, L.T("Provjeri &ažuriranja"));
+            W.AppendMenu(m, 0, (IntPtr)3, L.T("Što je &novo"));
+            W.AppendMenu(m, 0, (IntPtr)4, L.T("&O programu"));
+            W.RECT r;
+            W.GetWindowRect(Item(ID_HELP), out r);
+            // The posted Down arrow highlights the first item, as when a menu bar menu opens.
+            W.PostMessage(h, W.WM_KEYDOWN, (IntPtr)0x28, IntPtr.Zero);
+            int cmd = W.TrackPopupMenu(m, 0x0100 /* TPM_RETURNCMD */, r.L, r.B, 0, h, IntPtr.Zero);
+            W.DestroyMenu(m);
+            if (cmd == 1) ShowHelp();
+            else if (cmd == 2) CheckUpdates();
+            else if (cmd == 3) TextDialog.Show(h, L.T("Što je novo"), WhatsNew());
+            else if (cmd == 4) ShowAbout();
         }
 
         // ---------- running ----------
 
-        DialogResult ShowMsg(string text, MessageBoxButtons buttons = MessageBoxButtons.OK,
-            MessageBoxIcon icon = MessageBoxIcon.Information, MessageBoxDefaultButton def = MessageBoxDefaultButton.Button1,
-            string title = "Robocopy")
+        bool TestInput(Options o)
         {
-            return MessageBox.Show(this, text, title, buttons, icon, def);
-        }
-
-        bool TestInput()
-        {
-            string src = tbSrc.Text.Trim().Trim('"');
-            string dst = tbDst.Text.Trim().Trim('"');
+            string src = o.Src.Trim().Trim('"');
+            string dst = o.Dst.Trim().Trim('"');
             if (src.Length == 0 || !Directory.Exists(src))
             {
-                ShowMsg(L.T("Izvorna mapa ne postoji."), MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                tbSrc.Focus();
+                Msg(L.T("Izvorna mapa ne postoji."), W.MB_ICONWARNING);
+                FocusTo(ID_SRC);
                 return false;
             }
             if (dst.Length == 0)
             {
-                ShowMsg(L.T("Upišite ili odaberite odredište."), MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                tbDst.Focus();
+                Msg(L.T("Upišite ili odaberite odredište."), W.MB_ICONWARNING);
+                FocusTo(ID_DST);
                 return false;
             }
             string fs, fd;
@@ -387,256 +409,111 @@ namespace NemovizRobocopy
             }
             catch (Exception)
             {
-                // The PowerShell version silently aborted here; a message is better than nothing.
-                ShowMsg(L.T("Putanja odredišta nije ispravna."), MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                tbDst.Focus();
+                Msg(L.T("Putanja odredišta nije ispravna."), W.MB_ICONWARNING);
+                FocusTo(ID_DST);
                 return false;
             }
             if (string.Equals(fs, fd, StringComparison.OrdinalIgnoreCase))
             {
-                ShowMsg(L.T("Izvor i odredište su ista mapa."), MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                Msg(L.T("Izvor i odredište su ista mapa."), W.MB_ICONWARNING);
                 return false;
             }
             if (fd.StartsWith(fs + "\\", StringComparison.OrdinalIgnoreCase))
             {
-                ShowMsg(L.T("Odredište ne smije biti unutar izvora."), MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                Msg(L.T("Odredište ne smije biti unutar izvora."), W.MB_ICONWARNING);
                 return false;
             }
-            if (!chkDry.Checked)
+            if (!o.Dry)
             {
-                string d = Modes[cbMode.SelectedIndex].D;
+                string d = Choices.Modes()[o.Mode].D;
                 string q = null;
                 if (d == "mir") q = L.T("Zrcaljenje briše na odredištu sve čega nema u izvoru:") + "\n" + fd + "\n\n" + L.T("Nastaviti?");
                 if (d == "move") q = L.T("Premještanje briše datoteke iz izvora nakon kopiranja:") + "\n" + fs + "\n\n" + L.T("Nastaviti?");
-                if (q != null && ShowMsg(q, MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes)
-                    return false;
+                if (q != null && Msg(q, W.MB_YESNO | W.MB_ICONWARNING | W.MB_DEFBUTTON2) != W.IDYES) return false;
             }
             return true;
         }
 
-        void SetTitle(string state)
+        void OnRun()
         {
-            Text = string.IsNullOrEmpty(state) ? "Robocopy" : "Robocopy – " + state;
-        }
-
-        Process StartRobo(string extra, string log)
-        {
-            var list = GetArgList();
-            if (!string.IsNullOrEmpty(extra)) list.Add(extra);
-            list.Add("/UNILOG:\"" + log + "\"");
-            var psi = new ProcessStartInfo
-            {
-                FileName = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "System32\\robocopy.exe"),
-                Arguments = string.Join(" ", list),
-                UseShellExecute = false,
-                CreateNoWindow = true,
-            };
-            return Process.Start(psi);
-        }
-
-        // Phase 1 (count): a quiet /L run that tells how many files will be copied.
-        // Phase 2 (copy): the real run; progress = copied file lines in its log / count.
-        // A dry run requested by the user skips phase 1.
-        void StartCopy()
-        {
-            string logDir = Path.GetTempPath();
-            if (chkLog.Checked) logDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "Robocopy");
-            Directory.CreateDirectory(logDir);
-            logPath = Path.Combine(logDir, "robocopy-" + DateTime.Now.ToString("yyyy-MM-dd-HHmmss") + ".log");
-            stopped = false;
-            dryRun = chkDry.Checked;
-            total = 0;
-            done = 0;
-            readPos = 0;
-            partial = "";
-            if (dryRun)
-            {
-                StartPhase2();
-            }
-            else
-            {
-                phase = "count";
-                countLog = Path.Combine(Path.GetTempPath(), "robocopy-count-" + Guid.NewGuid().ToString("N") + ".log");
-                SetTitle(L.T("Brojanje"));
-                proc = StartRobo("/L", countLog);
-            }
-        }
-
-        void StartPhase2()
-        {
-            phase = "copy";
-            SetTitle(dryRun ? L.T("Simulacija") : L.F("Kopiranje {0}%", 0));
-            proc = StartRobo("", logPath);
-        }
-
-        void EndCount()
-        {
-            var f = GetFileCounts(countLog);
-            if (f != null) total = f[1];
-            TryDelete(countLog);
-        }
-
-        static void TryDelete(string path)
-        {
-            try { if (path != null) File.Delete(path); } catch { }
-        }
-
-        // Reads only the part of the growing UTF-16 log added since the last call.
-        void ReadProgress()
-        {
-            FileStream fs;
-            try { fs = new FileStream(logPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite); }
-            catch { return; }
-            using (fs)
-            {
-                long n = fs.Length - readPos;
-                if (n < 2) return;
-                n = Math.Min(n, 8L * 1024 * 1024);
-                n -= n % 2;
-                var buf = new byte[n];
-                fs.Position = readPos;
-                int r = fs.Read(buf, 0, (int)n);
-                r -= r % 2;
-                readPos += r;
-                string[] lines = (partial + Encoding.Unicode.GetString(buf, 0, r)).Split('\n');
-                partial = lines[lines.Length - 1];
-                for (int i = 0; i < lines.Length - 1; i++)
-                    if (FileLineRx.IsMatch(lines[i])) done++;
-            }
-        }
-
-        int GetPercent()
-        {
-            if (total <= 0) return 0;
-            return (int)Math.Min(99, Math.Floor(100.0 * done / total));
-        }
-
-        static long[] GetFileCounts(string path, string kind = "Files")
-        {
-            long[] res = null;
-            if (string.IsNullOrEmpty(path) || !File.Exists(path)) return null;
-            var rx = new Regex(@"^\s*" + kind + @"\s*:\s*(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)", RegexOptions.IgnoreCase);
+            if (run.Running) { Msg(L.T("Kopiranje je već u tijeku.")); return; }
+            var o = Read();
+            if (!TestInput(o)) return;
             try
             {
-                using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
-                using (var sr = new StreamReader(fs, Encoding.Unicode))
-                {
-                    string l;
-                    while ((l = sr.ReadLine()) != null)
-                    {
-                        var m = rx.Match(l);
-                        if (m.Success) res = Enumerable.Range(1, 6).Select(i => long.Parse(m.Groups[i].Value)).ToArray();
-                    }
-                }
+                runOpts = o;
+                run.Start(o);
+                SetTitle(o.Dry ? L.T("Simulacija") : L.T("Brojanje"));
+                SetRunning(true);
+                W.SetTimer(h, TIMER, 500, IntPtr.Zero);
             }
-            catch { }
-            return res;
-        }
-
-        string GetSummary(int code)
-        {
-            var files = GetFileCounts(logPath, "Files");
-            var dirs = GetFileCounts(logPath, "Dirs");
-            var s = new List<string>();
-            if (stopped) s.Add(L.T("Kopiranje je zaustavljeno."));
-            else if (dryRun) s.Add(L.T("Simulacija je gotova, ništa nije promijenjeno. Brojevi pokazuju što bi se dogodilo."));
-            else s.Add(L.T("Kopiranje je gotovo."));
-            if (!stopped)
+            catch (Exception ex)
             {
-                if (files != null) s.Add(L.F("Datoteke: ukupno {0}, kopirano {1}, preskočeno {2}, neuspjelo {3}, višak na odredištu {4}.", files[0], files[1], files[2], files[4], files[5]));
-                if (dirs != null) s.Add(L.F("Mape: ukupno {0}, kopirano {1}, neuspjelo {2}.", dirs[0], dirs[1], dirs[4]));
-                if (code >= 16) s.Add(L.T("Ozbiljna greška: Robocopy nije mogao raditi, vjerojatno zbog putanje ili dozvola."));
-                else if ((code & 8) != 0) s.Add(L.T("Neke datoteke ili mape nisu kopirane."));
-                else if ((code & 4) != 0) s.Add(L.T("Neke datoteke ili mape se ne podudaraju."));
-                else s.Add(L.T("Bez grešaka."));
-                s.Add(L.F("Izlazni kod: {0}.", code));
+                Msg(L.F("Robocopy se nije pokrenuo: {0}", ex.Message), W.MB_ICONERROR);
             }
-            return string.Join("\n", s);
         }
 
         void SetRunning(bool running)
         {
             if (running)
             {
-                btnStop.Enabled = true;
-                lbStatus.Text = L.T("Stanje: kopiranje u tijeku.");
+                W.EnableWindow(Item(ID_STOP), true);
+                W.SetWindowText(Item(ID_STATUS), L.T("Stanje: kopiranje u tijeku."));
             }
             else
             {
-                // A disabled button loses focus to the next control; move it first, to a known place.
-                if (btnStop.Focused) btnOk.Focus();
-                btnStop.Enabled = false;
-                lbStatus.Text = L.T("Stanje: završeno.");
+                // A disabled control keeps no focus; move it first, to a known place.
+                if (W.GetFocus() == Item(ID_STOP)) FocusTo(ID_RUN);
+                W.EnableWindow(Item(ID_STOP), false);
+                W.SetWindowText(Item(ID_STATUS), L.T("Stanje: završeno."));
             }
         }
 
         void OnTick()
         {
-            if (proc == null) return;
-            if (phase == "copy" && !dryRun)
+            if (run.Proc == null) return;
+            if (run.Phase == "copy" && !run.DryRun)
             {
-                ReadProgress();
-                SetTitle(L.F("Kopiranje {0}%", GetPercent()));
+                run.ReadProgress();
+                SetTitle(L.F("Kopiranje {0}%", run.Percent()));
             }
-            if (!proc.HasExited) return;
-            int code = proc.ExitCode;
-            proc = null;
-            if (phase == "count" && !stopped)
+            if (!run.Proc.HasExited) return;
+            int code = run.Proc.ExitCode;
+            run.Proc = null;
+            if (run.Phase == "count" && !run.Stopped)
             {
-                EndCount();
-                try { StartPhase2(); }
-                catch { stopped = true; }
-                if (proc != null) return;
+                run.EndCount();
+                try { run.StartPhase2(runOpts); SetTitle(L.F("Kopiranje {0}%", 0)); }
+                catch { run.Stopped = true; }
+                if (run.Proc != null) return;
             }
-            timer.Stop();
+            W.KillTimer(h, TIMER);
             SetRunning(false);
             SetTitle("");
-            if (phase == "count")
+            if (run.Phase == "count")
             {
-                TryDelete(countLog);
-                ShowMsg(L.T("Kopiranje je zaustavljeno prije početka."));
+                Runner.TryDelete(run.CountLog);
+                Msg(L.T("Kopiranje je zaustavljeno prije početka."));
                 return;
             }
-            string text = GetSummary(code) + "\n\n" + L.T("Otvoriti zapisnik?");
-            var icon = MessageBoxIcon.Information;
-            if (code >= 8 && !stopped) icon = MessageBoxIcon.Warning;
-            if (ShowMsg(text, MessageBoxButtons.YesNo, icon, MessageBoxDefaultButton.Button2) == DialogResult.Yes)
+            string text = run.Summary(code) + "\n\n" + L.T("Otvoriti zapisnik?");
+            uint icon = code >= 8 && !run.Stopped ? W.MB_ICONWARNING : W.MB_ICONINFORMATION;
+            if (Msg(text, W.MB_YESNO | icon | W.MB_DEFBUTTON2) == W.IDYES)
             {
-                try { Process.Start("notepad.exe", "\"" + logPath + "\""); } catch { }
+                try { Process.Start("notepad.exe", "\"" + run.LogPath + "\""); } catch { }
             }
-        }
-
-        bool TestRunning()
-        {
-            return proc != null && !proc.HasExited;
         }
 
         bool ConfirmStop()
         {
-            if (ShowMsg(L.T("Zaustaviti kopiranje? Datoteka koja se upravo kopira ostat će nedovršena."),
-                MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) == DialogResult.Yes)
+            if (Msg(L.T("Zaustaviti kopiranje? Datoteka koja se upravo kopira ostat će nedovršena."),
+                W.MB_YESNO | W.MB_ICONQUESTION | W.MB_DEFBUTTON2) == W.IDYES)
             {
-                stopped = true;
-                try { proc.Kill(); } catch { }
+                run.Stopped = true;
+                try { run.Proc.Kill(); } catch { }
                 return true;
             }
             return false;
-        }
-
-        void OnOk()
-        {
-            if (TestRunning()) { ShowMsg(L.T("Kopiranje je već u tijeku.")); return; }
-            if (!TestInput()) return;
-            try
-            {
-                StartCopy();
-                SetRunning(true);
-                timer.Start();
-            }
-            catch (Exception ex)
-            {
-                ShowMsg(L.F("Robocopy se nije pokrenuo: {0}", ex.Message), MessageBoxButtons.OK, MessageBoxIcon.Error);
-            }
         }
 
         // ---------- help menu ----------
@@ -698,40 +575,7 @@ namespace NemovizRobocopy
 
         void ShowHelp()
         {
-            ShowText(L.T("Robocopy, pomoć"), HelpText());
-        }
-
-        void ShowText(string title, string[] lines)
-        {
-            using (var h = new Form())
-            {
-                h.Text = title;
-                h.StartPosition = FormStartPosition.CenterParent;
-                h.AutoScaleDimensions = new SizeF(96, 96);
-                h.AutoScaleMode = AutoScaleMode.Dpi;
-                h.ClientSize = new Size(600, 520);
-                h.MinimizeBox = false;
-                h.MaximizeBox = false;
-                h.ShowInTaskbar = false;
-                var tb = new TextBox
-                {
-                    Multiline = true,
-                    ReadOnly = true,
-                    WordWrap = true,
-                    ScrollBars = ScrollBars.Vertical,
-                    Dock = DockStyle.Fill,
-                    AccessibleName = title,
-                    Text = string.Join("\r\n", lines),
-                };
-                var b = new Button { Text = L.T("Zatvori"), Dock = DockStyle.Bottom, Height = 32, FlatStyle = FlatStyle.System, DialogResult = DialogResult.Cancel };
-                h.Controls.Add(tb);
-                h.Controls.Add(b);
-                tb.TabIndex = 0;
-                b.TabIndex = 1;
-                h.CancelButton = b;
-                h.Shown += (s, e) => { tb.Focus(); tb.Select(0, 0); };
-                h.ShowDialog(this);
-            }
+            TextDialog.Show(h, L.T("Robocopy, pomoć"), HelpText());
         }
 
         void ShowAbout()
@@ -741,10 +585,10 @@ namespace NemovizRobocopy
                 + L.T("Dizajn i projekt: Nemoguća vizija") + "\n"
                 + L.T("Kodiranje: Claude (Anthropic)") + "\n\n"
                 + "nemoviz.org";
-            ShowMsg(text, MessageBoxButtons.OK, MessageBoxIcon.Information, MessageBoxDefaultButton.Button1, L.T("O programu"));
+            Msg(text, W.MB_ICONINFORMATION, L.T("O programu"));
         }
 
-        // Asks GitHub for the latest release; runs off the UI thread, answers with a message box.
+        // Asks GitHub for the latest release off the UI thread; the answer comes back as a message.
         void CheckUpdates()
         {
             if (checking) return;
@@ -773,8 +617,9 @@ namespace NemovizRobocopy
                     else err = ex.Message;
                 }
                 catch (Exception ex) { err = ex.Message; }
-                try { BeginInvoke(new Action(() => { checking = false; ShowUpdateResult(tag, err); })); }
-                catch { checking = false; }
+                updTag = tag;
+                updErr = err;
+                W.PostMessage(h, WM_UPDATE_RESULT, IntPtr.Zero, IntPtr.Zero);
             });
         }
 
@@ -783,71 +628,73 @@ namespace NemovizRobocopy
             string title = L.T("Provjera ažuriranja");
             if (err != null)
             {
-                ShowMsg(L.F("Provjera ažuriranja nije uspjela: {0}", err), MessageBoxButtons.OK, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button1, title);
+                Msg(L.F("Provjera ažuriranja nije uspjela: {0}", err), W.MB_ICONWARNING, title);
                 return;
             }
             Version latest;
             if (string.IsNullOrEmpty(tag) || !Version.TryParse(tag.TrimStart('v', 'V'), out latest))
             {
-                ShowMsg(L.T("Još nema objavljenih izdanja."), MessageBoxButtons.OK, MessageBoxIcon.Information, MessageBoxDefaultButton.Button1, title);
+                Msg(L.T("Još nema objavljenih izdanja."), W.MB_ICONINFORMATION, title);
                 return;
             }
             latest = new Version(latest.Major, latest.Minor, Math.Max(0, latest.Build));
             if (latest <= Program.Version)
             {
-                ShowMsg(L.F("Imate najnoviju inačicu, {0}.", Program.Version), MessageBoxButtons.OK, MessageBoxIcon.Information, MessageBoxDefaultButton.Button1, title);
+                Msg(L.F("Imate najnoviju inačicu, {0}.", Program.Version), W.MB_ICONINFORMATION, title);
                 return;
             }
             string q = L.F("Dostupna je nova inačica {0}. Vi imate {1}.", latest, Program.Version) + "\n\n" + L.T("Otvoriti stranicu za preuzimanje?");
-            if (ShowMsg(q, MessageBoxButtons.YesNo, MessageBoxIcon.Information, MessageBoxDefaultButton.Button1, title) == DialogResult.Yes)
+            if (Msg(q, W.MB_YESNO | W.MB_ICONINFORMATION, title) == W.IDYES)
             {
                 try { Process.Start("https://github.com/" + Program.Repo + "/releases/latest"); } catch { }
             }
         }
+    }
 
-        // ---------- self test ----------
+    /// <summary>A modal dialog with a read-only text and Zatvori; Esc closes it.</summary>
+    sealed class TextDialog
+    {
+        const int ID_TEXT = 201, ID_TITLE = 200;
+        readonly DlgProc proc;
+        readonly string text;
 
-        public int SelfTest()
+        TextDialog(string text) { this.text = text; proc = Proc; }
+
+        public static void Show(IntPtr owner, string title, string[] lines)
         {
-            try { Console.OutputEncoding = Encoding.UTF8; } catch { }
-            Console.WriteLine("language: " + L.Current);
-            string root = Path.Combine(Path.GetTempPath(), "robogui-test-" + Guid.NewGuid().ToString("N"));
-            string src = Path.Combine(root, "izvor šđčćž");
-            string dst = Path.Combine(root, "odredište");
-            Directory.CreateDirectory(Path.Combine(src, "podmapa"));
-            File.WriteAllText(Path.Combine(src, "a.txt"), "a\r\n");
-            File.WriteAllText(Path.Combine(src, "b.txt"), "b\r\n");
-            File.WriteAllText(Path.Combine(src, "podmapa\\čćž.txt"), "c\r\n");
-            var blob = new byte[200 * 1024];
-            for (int i = 1; i <= 1500; i++) File.WriteAllBytes(Path.Combine(src, "podmapa\\f" + i + ".bin"), blob);
-            tbSrc.Text = src;
-            tbDst.Text = dst;
-            chkLog.Checked = false;
-            cbThreads.SelectedIndex = 2;
-            foreach (int pass in new[] { 1, 2 })
+            var d = new TextDialog(string.Join("\r\n", lines));
+            var t = new DlgTemplate();
+            string close = L.T("Zatvori");
+            int cw;
+            using (var ms = new W.Measure()) cw = Math.Max(50, ms.Width(close) + 12);
+            // The label names the text field for the screen reader.
+            t.Add(W.SS_NOPREFIX, 0, 7, 7, 306, 8, ID_TITLE, W.STATIC, title);
+            t.Add(W.WS_TABSTOP | W.ES_MULTILINE | W.ES_READONLY | W.ES_AUTOVSCROLL | W.WS_VSCROLL, W.WS_EX_CLIENTEDGE,
+                7, 18, 306, 212, ID_TEXT, W.EDIT, "");
+            t.Add(W.WS_TABSTOP | W.BS_PUSHBUTTON, 0, 313 - cw, 236, cw, 14, W.IDCANCEL, W.BUTTON, close);
+            IntPtr tmpl = t.Build(title, W.DS_MODALFRAME | W.DS_CENTER | W.WS_POPUP | W.WS_CAPTION | W.WS_SYSMENU, 0, 320, 257);
+            try { W.DialogBoxIndirectParam(W.GetModuleHandle(IntPtr.Zero), tmpl, owner, d.proc, IntPtr.Zero); }
+            finally { Marshal.FreeHGlobal(tmpl); }
+        }
+
+        IntPtr Proc(IntPtr h, uint msg, IntPtr wp, IntPtr lp)
+        {
+            switch (msg)
             {
-                Console.WriteLine("--- pass " + pass);
-                Console.WriteLine(tbCmd.Text);
-                StartCopy();
-                proc.WaitForExit();
-                EndCount();
-                Console.WriteLine("count phase total: " + total);
-                StartPhase2();
-                var seen = new List<int>();
-                while (!proc.HasExited)
-                {
-                    Thread.Sleep(200);
-                    ReadProgress();
-                    seen.Add(GetPercent());
-                }
-                ReadProgress();
-                Console.WriteLine("percent samples: " + string.Join(" ", seen.Distinct()));
-                Console.WriteLine("copied lines counted: " + done);
-                Console.WriteLine(GetSummary(proc.ExitCode));
-                TryDelete(logPath);
+                case W.WM_INITDIALOG:
+                    IntPtr e = W.GetDlgItem(h, ID_TEXT);
+                    W.MakeQuiet(e);
+                    W.SetWindowText(e, text);
+                    W.SendMessage(e, W.EM_SETSEL, IntPtr.Zero, IntPtr.Zero);
+                    return (IntPtr)1; // focus goes to the text, the first tab stop
+                case W.WM_CLOSE:
+                    W.EndDialog(h, IntPtr.Zero);
+                    return (IntPtr)1;
+                case W.WM_COMMAND:
+                    if (W.Low(wp) == W.IDCANCEL) W.EndDialog(h, IntPtr.Zero);
+                    return (IntPtr)1;
             }
-            Directory.Delete(root, true);
-            return 0;
+            return IntPtr.Zero;
         }
     }
 }

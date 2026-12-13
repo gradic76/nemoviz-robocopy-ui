@@ -8,7 +8,7 @@ set -e
 D="$(cd "$(dirname "$0")" && pwd)"
 CSC="C:/Program Files/Microsoft Visual Studio/18/Community/MSBuild/Current/Bin/Roslyn/csc.exe"
 R="C:/Program Files (x86)/Reference Assemblies/Microsoft/Framework/.NETFramework/v4.8"
-REF=(-noconfig -r:"$R/System.dll" -r:"$R/System.Core.dll" -r:"$R/System.Drawing.dll" -r:"$R/System.Windows.Forms.dll")
+REF=(-noconfig -r:"$R/System.dll" -r:"$R/System.Core.dll")
 OPT=(-nologo -platform:x64 -optimize -codepage:65001 -win32icon:"$D/nemoviz.ico" -win32manifest:"$D/app.manifest")
 
 perl "$D/tools/sr-cyrillic.pl" "$D/jezici/sr-Latn.lang" "$D/jezici/sr-Cyrl.lang"
