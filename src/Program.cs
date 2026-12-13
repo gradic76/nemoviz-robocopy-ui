@@ -71,6 +71,9 @@ namespace NemovizRobocopy
         static Choice[] Modes;
         static Choice[] Copies;
 
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        static extern bool PostMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
+
         static readonly Regex FileLineRx = new Regex(@"^\s*(New File|Newer|Older|Changed|Tweaked)\s", RegexOptions.IgnoreCase);
 
         readonly TableLayoutPanel t;
@@ -82,7 +85,7 @@ namespace NemovizRobocopy
         readonly CheckBox chkDry, chkZ, chkXO, chkXJ, chkXA, chkLog;
         readonly Label lbStatus;
         readonly Button btnOk, btnStop, btnHelp, btnExit;
-        readonly ContextMenuStrip helpMenu;
+        readonly ContextMenu helpMenu;
         readonly System.Windows.Forms.Timer timer;
 
         Process proc;
@@ -176,10 +179,10 @@ namespace NemovizRobocopy
             flow.FlowDirection = FlowDirection.RightToLeft;
             flow.AutoSize = true;
             flow.Anchor = AnchorStyles.Right;
-            btnOk = new Button { Text = L.T("&Potvrdi"), AutoSize = true };
-            btnStop = new Button { Text = L.T("Za&ustavi"), AutoSize = true, Enabled = false };
-            btnHelp = new Button { Text = L.T("Po&moć"), AutoSize = true, AccessibleRole = AccessibleRole.ButtonMenu };
-            btnExit = new Button { Text = L.T("&Izlaz"), AutoSize = true };
+            btnOk = new Button { Text = L.T("&Potvrdi"), AutoSize = true, FlatStyle = FlatStyle.System };
+            btnStop = new Button { Text = L.T("Za&ustavi"), AutoSize = true, FlatStyle = FlatStyle.System, Enabled = false };
+            btnHelp = new Button { Text = L.T("Po&moć"), AutoSize = true, FlatStyle = FlatStyle.System, AccessibleRole = AccessibleRole.ButtonMenu };
+            btnExit = new Button { Text = L.T("&Izlaz"), AutoSize = true, FlatStyle = FlatStyle.System };
             flow.Controls.Add(btnExit);
             flow.Controls.Add(btnHelp);
             flow.Controls.Add(btnStop);
@@ -190,17 +193,15 @@ namespace NemovizRobocopy
             btnExit.TabIndex = 3;
             Put(flow, 0, 3);
 
-            helpMenu = new ContextMenuStrip();
-            var miHelp = new ToolStripMenuItem(L.T("&Pomoć")) { ShortcutKeyDisplayString = "F1" };
-            miHelp.Click += (s, e) => ShowHelp();
-            var miUpdate = new ToolStripMenuItem(L.T("Provjeri &ažuriranja"));
-            miUpdate.Click += (s, e) => CheckUpdates();
-            var miNews = new ToolStripMenuItem(L.T("Što je &novo"));
-            miNews.Click += (s, e) => ShowText(L.T("Što je novo"), WhatsNew());
-            var miAbout = new ToolStripMenuItem(L.T("&O programu"));
-            miAbout.Click += (s, e) => ShowAbout();
-            helpMenu.Items.AddRange(new ToolStripItem[] { miHelp, miUpdate, miNews, miAbout });
-            helpMenu.Opened += (s, e) => helpMenu.Items[0].Select();
+            // A native Windows popup menu, not a ToolStrip: with ToolStrip JAWS read neither the
+            // underlined letters nor F1 (author, 2026-12-13). The posted Down arrow highlights the
+            // first item, as when a menu bar menu opens.
+            helpMenu = new ContextMenu();
+            helpMenu.MenuItems.Add(L.T("&Pomoć") + "\tF1", (s, e) => ShowHelp());
+            helpMenu.MenuItems.Add(L.T("Provjeri &ažuriranja"), (s, e) => CheckUpdates());
+            helpMenu.MenuItems.Add(L.T("Što je &novo"), (s, e) => ShowText(L.T("Što je novo"), WhatsNew()));
+            helpMenu.MenuItems.Add(L.T("&O programu"), (s, e) => ShowAbout());
+            helpMenu.Popup += (s, e) => PostMessage(btnHelp.Handle, 0x0100 /* WM_KEYDOWN */, (IntPtr)0x28 /* VK_DOWN */, IntPtr.Zero);
 
             foreach (var c in new[] { tbSrc, tbDst, tbXD, tbXF }) c.TextChanged += (s, e) => UpdatePreview();
             foreach (var c in new[] { cbMode, cbCopy, cbRetry, cbWait, cbThreads }) c.SelectedIndexChanged += (s, e) => UpdatePreview();
@@ -248,6 +249,7 @@ namespace NemovizRobocopy
             return new Label
             {
                 Text = text,
+                FlatStyle = FlatStyle.System,
                 AutoSize = true,
                 Anchor = AnchorStyles.Left,
                 Margin = new Padding(3, 6, 8, 3),
@@ -260,7 +262,7 @@ namespace NemovizRobocopy
             Put(NewLabel(labelText), 0);
             var tb = new TextBox { Width = 420, AccessibleName = name };
             Put(tb, 1);
-            var b = new Button { Text = buttonText, AutoSize = true };
+            var b = new Button { Text = buttonText, AutoSize = true, FlatStyle = FlatStyle.System };
             b.Click += (s, e) =>
             {
                 using (var d = new FolderBrowserDialog())
@@ -289,7 +291,7 @@ namespace NemovizRobocopy
         CheckBox AddCheck(string text, bool isChecked)
         {
             AddRow();
-            var c = new CheckBox { Text = text, AutoSize = true, Checked = isChecked };
+            var c = new CheckBox { Text = text, AutoSize = true, FlatStyle = FlatStyle.System, Checked = isChecked };
             Put(c, 0, 3);
             return c;
         }
@@ -721,7 +723,7 @@ namespace NemovizRobocopy
                     AccessibleName = title,
                     Text = string.Join("\r\n", lines),
                 };
-                var b = new Button { Text = L.T("Zatvori"), Dock = DockStyle.Bottom, Height = 32, DialogResult = DialogResult.Cancel };
+                var b = new Button { Text = L.T("Zatvori"), Dock = DockStyle.Bottom, Height = 32, FlatStyle = FlatStyle.System, DialogResult = DialogResult.Cancel };
                 h.Controls.Add(tb);
                 h.Controls.Add(b);
                 tb.TabIndex = 0;
