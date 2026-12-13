@@ -584,6 +584,7 @@ namespace NemovizRobocopy
                 + L.T("Pristupačno sučelje za Windowsov robocopy.") + "\n\n"
                 + L.T("Dizajn i projekt: Nemoguća vizija") + "\n"
                 + L.T("Kodiranje: Claude (Anthropic)") + "\n\n"
+                + L.T("Slobodni softver pod licencom GNU General Public License, inačica 3.") + "\n"
                 + "nemoviz.org";
             Msg(text, W.MB_ICONINFORMATION, L.T("O programu"));
         }

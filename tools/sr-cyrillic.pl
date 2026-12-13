@@ -192,6 +192,7 @@ my @names = qw(Robocopy GitHub Esc Nemoviz Book Reader Claude Anthropic Google C
 # what it reports is coincidence (audio, format, problem, signal and disk are
 # Serbian words too, and must be Cyrillic), so it is read rather than obeyed.
 my @phrases = (
+    'GNU General Public License',                   # Robocopy UI: licence name stays Latin
     'Add to balance', 'Create new secret key', 'Create new API key',
     'Text-to-Speech', 'Windows Update', 'ChatGPT Team', 'ChatGPT Business',
     'ChatGPT', 'Gmail', 'Outlook', 'Hotmail', 'OneCore', 'One Core',
